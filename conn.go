@@ -40,8 +40,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/apache/cassandra-gocql-driver/v2/internal/lru"
 	"github.com/apache/cassandra-gocql-driver/v2/internal/streams"
+	"github.com/maypok86/otter/v2"
 )
 
 // approve the authenticator with the list of allowed authenticators. If the provided list is empty,
@@ -1402,79 +1402,52 @@ type inflightPrepare struct {
 }
 
 func (c *Conn) prepareStatement(ctx context.Context, stmt string, tracer Tracer, keyspace string) (*preparedStatment, error) {
-	stmtCacheKey := c.session.stmtsLRU.keyFor(c.host.HostID(), keyspace, stmt)
-	flight, ok := c.session.stmtsLRU.execIfMissing(stmtCacheKey, func(lru *lru.Cache) *inflightPrepare {
-		flight := &inflightPrepare{
-			done: make(chan struct{}),
+	loader := func(ctx context.Context, key string) (*preparedStatment, error) {
+		prep := &writePrepareFrame{
+			statement: stmt,
 		}
-		lru.Add(stmtCacheKey, flight)
-		return flight
-	})
+		if c.version > protoVersion4 {
+			prep.keyspace = keyspace
+		}
 
-	if !ok {
-		go func() {
-			defer close(flight.done)
+		framer, err := c.exec(c.ctx, prep, tracer)
+		if err != nil {
+			return nil, err
+		}
 
-			prep := &writePrepareFrame{
-				statement: stmt,
-			}
-			if c.version > protoVersion4 {
-				prep.keyspace = keyspace
-			}
+		frame, err := framer.parseFrame()
+		if err != nil {
+			return nil, err
+		}
 
-			// we won the race to do the load, if our context is canceled we shouldnt
-			// stop the load as other callers are waiting for it but this caller should get
-			// their context cancelled error.
-			framer, err := c.exec(c.ctx, prep, tracer)
-			if err != nil {
-				flight.err = err
-				c.session.stmtsLRU.remove(stmtCacheKey)
-				return
-			}
+		// TODO(zariel): tidy this up, simplify handling of frame parsing so its not duplicated
+		// everytime we need to parse a frame.
+		if len(framer.traceID) > 0 && tracer != nil {
+			tracer.Trace(framer.traceID)
+		}
 
-			frame, err := framer.parseFrame()
-			if err != nil {
-				flight.err = err
-				c.session.stmtsLRU.remove(stmtCacheKey)
-				return
-			}
-
-			// TODO(zariel): tidy this up, simplify handling of frame parsing so its not duplicated
-			// everytime we need to parse a frame.
-			if len(framer.traceID) > 0 && tracer != nil {
-				tracer.Trace(framer.traceID)
-			}
-
-			switch x := frame.(type) {
-			case *resultPreparedFrame:
-				flight.preparedStatment = &preparedStatment{
-					// defensively copy as we will recycle the underlying buffer after we
-					// return.
-					id:               copyBytes(x.preparedID),
-					resultMetadataID: copyBytes(x.resultMetadataID),
-					// the type info's should _not_ have a reference to the framers read buffer,
-					// therefore we can just copy them directly.
-					request:  x.reqMeta,
-					response: x.respMeta,
-				}
-			case error:
-				flight.err = x
-			default:
-				flight.err = NewErrProtocol("Unknown type in response to prepare frame: %s", x)
-			}
-
-			if flight.err != nil {
-				c.session.stmtsLRU.remove(stmtCacheKey)
-			}
-		}()
+		switch x := frame.(type) {
+		case *resultPreparedFrame:
+			return &preparedStatment{
+				// defensively copy as we will recycle the underlying buffer after we
+				// return.
+				id:               copyBytes(x.preparedID),
+				resultMetadataID: copyBytes(x.resultMetadataID),
+				// the type info's should _not_ have a reference to the framers read buffer,
+				// therefore we can just copy them directly.
+				request:  x.reqMeta,
+				response: x.respMeta,
+			}, nil
+		case error:
+			return nil, x
+		default:
+			return nil, NewErrProtocol("Unknown type in response to prepare frame: %s", x)
+		}
 	}
 
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-flight.done:
-		return flight.preparedStatment, flight.err
-	}
+	stmtCacheKey := keyForPreparedLRU(c.host.HostID(), keyspace, stmt)
+
+	return c.session.stmtsLRU.Get(ctx, stmtCacheKey, otter.LoaderFunc[string, *preparedStatment](loader))
 }
 
 func marshalQueryValue(typ TypeInfo, value interface{}, dst *queryValues) error {
@@ -1623,25 +1596,19 @@ func (c *Conn) executeQuery(ctx context.Context, q *internalQuery) *Iter {
 			// If a RESULT/Rows message reports
 			//      changed resultset metadata with the Metadata_changed flag, the reported new
 			//      resultset metadata must be used in subsequent executions
-			stmtCacheKey := c.session.stmtsLRU.keyFor(c.host.HostID(), usedKeyspace, qryOpts.stmt)
-			oldInflight, ok := c.session.stmtsLRU.get(stmtCacheKey)
+			stmtCacheKey := keyForPreparedLRU(c.host.HostID(), usedKeyspace, qryOpts.stmt)
+			oldPrepStmt, ok := c.session.stmtsLRU.GetIfPresent(stmtCacheKey)
 			if ok {
-				newInflight := &inflightPrepare{
-					done: make(chan struct{}),
-					preparedStatment: &preparedStatment{
-						id:               oldInflight.preparedStatment.id,
-						resultMetadataID: x.meta.newMetadataID,
-						request:          oldInflight.preparedStatment.request,
-						response:         x.meta,
-					},
+				newPrepStmt := &preparedStatment{
+					id:               oldPrepStmt.id,
+					resultMetadataID: x.meta.newMetadataID,
+					request:          oldPrepStmt.request,
+					response:         x.meta,
 				}
-				// The driver should close this done to avoid deadlocks of
-				// other subsequent requests
-				close(newInflight.done)
-				c.session.stmtsLRU.add(stmtCacheKey, newInflight)
+				c.session.stmtsLRU.Set(stmtCacheKey, newPrepStmt)
 				// Updating info to ensure the code is looking at the updated
 				// version of the prepared statement
-				info = newInflight.preparedStatment
+				info = newPrepStmt
 			}
 		}
 		iter.meta = x.meta
@@ -1692,8 +1659,8 @@ func (c *Conn) executeQuery(ctx context.Context, q *internalQuery) *Iter {
 		// is not consistent with regards to its schema.
 		return iter
 	case *RequestErrUnprepared:
-		stmtCacheKey := c.session.stmtsLRU.keyFor(c.host.HostID(), usedKeyspace, qryOpts.stmt)
-		c.session.stmtsLRU.evictPreparedID(stmtCacheKey, x.StatementId)
+		stmtCacheKey := keyForPreparedLRU(c.host.HostID(), usedKeyspace, qryOpts.stmt)
+		c.session.stmtsLRU.Invalidate(stmtCacheKey)
 		return c.executeQuery(ctx, q)
 	case error:
 		iter.err = x
@@ -1853,8 +1820,8 @@ func (c *Conn) executeBatch(ctx context.Context, b *internalBatch) *Iter {
 	case *RequestErrUnprepared:
 		stmt, found := stmts[string(x.StatementId)]
 		if found {
-			key := c.session.stmtsLRU.keyFor(c.host.HostID(), usedKeyspace, stmt)
-			c.session.stmtsLRU.evictPreparedID(key, x.StatementId)
+			key := keyForPreparedLRU(c.host.HostID(), usedKeyspace, stmt)
+			c.session.stmtsLRU.Invalidate(key)
 		}
 		return c.executeBatch(ctx, b)
 	case *resultRowsFrame:
